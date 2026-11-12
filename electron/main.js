@@ -829,6 +829,18 @@ function buildAppMenu() {
  */
 function createBrowserWindow(initialUrl, partition, creds) {
   const part = partition || ('astra-' + rid());
+
+  // Preload argumanlari:
+  //  --astra-lang=<kod>      : secili dil (User.Parameters.language yedegi)
+  //  --astra-same-window=1   : ic (darkorbit) baglantilari ayni pencerede ac
+  //                            kapatmak icin settings.json -> "sameWindowLinks": false
+  const preloadArgs = [];
+  if (language) preloadArgs.push('--astra-lang=' + language.code);
+  try {
+    if (readSettings().sameWindowLinks !== false) preloadArgs.push('--astra-same-window=1');
+  } catch (e) {
+    preloadArgs.push('--astra-same-window=1');
+  }
   const ses = session.fromPartition(part);
   const languageReady = prepareLanguageSession(ses);
 
@@ -845,7 +857,7 @@ function createBrowserWindow(initialUrl, partition, creds) {
       contextIsolation: true,
       nodeIntegration: false,
       preload: path.join(__dirname, 'browser-preload.js'),
-      additionalArguments: language ? ['--astra-lang=' + language.code] : []
+      additionalArguments: preloadArgs
     }
   });
 
@@ -873,11 +885,18 @@ function createBrowserWindow(initialUrl, partition, creds) {
   installReloadGuard(win);
 
   // window.open / target=_blank -> YENI pencere, ama AYNI oturum (ayni hesap)
-  win.webContents.on('new-window', (e, url) => {
+  // Not: ic (darkorbit) baglantilar buraya hic gelmez; preload onlari ayni
+  // pencerede acar (bkz. browser-preload.js --astra-same-window).
+  win.webContents.on('new-window', (e, url, frameName, disposition, options, features) => {
     e.preventDefault();
-    if (isHttp(url)) {
-      createBrowserWindow(url, part);
+    if (!isHttp(url)) {
+      console.log('new-window ignored (non-http): ' + url);
+      return;
     }
+    console.log('new window: ' + url
+      + (frameName && frameName !== '_blank' ? ' (name=' + frameName + ')' : '')
+      + (features ? ' [' + features + ']' : ''));
+    createBrowserWindow(url, part);
   });
 
   // Sag tik menusu

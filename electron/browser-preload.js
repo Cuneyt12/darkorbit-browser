@@ -39,6 +39,64 @@
   } catch (e) { /* ignore */ }
 })();
 
+// ---- Ic baglantilari ayni pencerede ac ----
+// DarkOrbit backpage'i bazi butonlarda window.open(url, '_blank') kullaniyor;
+// bunlar sayfanin parcasi (dock/shop item, mesaj yazma, profil arama sonucu,
+// haber linkleri...). Yeni pencere acmak yerine ayni pencerede gezinilir.
+// Kural:
+//   - ayni origin ya da *.darkorbit.com  + boyut verilmemis + isim bos/_blank
+//        -> AYNI pencere (window.open cagiran koda window'u geri dondurur)
+//   - window.open'a width/height verilmisse (paymentglobal, popMap, popup())
+//        -> yeni pencere (DarkOrbit bunlari popup olarak tasarlamis)
+//   - harici alan adi (instagram, discord, odeme saglayici, forum...)
+//        -> yeni pencere
+// Kapatmak icin: %APPDATA%\Astra Browser\settings.json -> {"sameWindowLinks": false}
+(function () {
+  let mode = '';
+  try {
+    const args = process.argv || [];
+    for (let i = 0; i < args.length; i++) {
+      if (args[i] === '--astra-same-window=1') { mode = 'game'; break; }
+      if (args[i] === '--astra-same-window=all') { mode = 'all'; break; }
+    }
+  } catch (e) { /* ignore */ }
+  // Sadece test icin: oyun disi sayfalarda da kurali uygula.
+  if (process.env.ASTRA_SAME_WINDOW_ALL === '1') mode = 'all';
+  if (!mode) return;
+
+  const hook = '(function(){' +
+    'var MODE=' + JSON.stringify(mode) + ';' +
+    // Oyun sayfasi degilse (harici site, odeme saglayici...) davranis aynen kalir.
+    'if(MODE!=="all"&&!/(^|\\.)darkorbit\\.com$/i.test(location.hostname))return;' +
+    'var origOpen=window.open;' +
+    'if(!origOpen||origOpen.__astraSameWindow)return;' +
+    'function isInternal(u){' +
+      'try{' +
+        'var url=new URL(String(u),location.href);' +
+        'if(!/^https?:$/i.test(url.protocol))return false;' +
+        'if(url.origin===location.origin)return true;' +
+        'return /(^|\\.)darkorbit\\.com$/i.test(url.hostname);' +
+      '}catch(e){return false;}' +
+    '}' +
+    'function hasSize(f){return /(^|[,\\s])(width|height)\\s*=/i.test(String(f||""));}' +
+    'var patched=function(url,name,features){' +
+      'var nm=String(name||"").toLowerCase();' +
+      'if(url&&isInternal(url)&&!hasSize(features)&&(nm===""||nm==="_blank"||nm==="_new")){' +
+        'try{console.log("[astra] same-window: "+url);}catch(e){}' +
+        'try{window.location.assign(String(url));}catch(e){}' +
+        'return window;' +
+      '}' +
+      'return origOpen.apply(window,arguments);' +
+    '};' +
+    'patched.__astraSameWindow=true;' +
+    'window.open=patched;' +
+  '})();';
+
+  try {
+    require('electron').webFrame.executeJavaScript(hook);
+  } catch (e) { /* ignore */ }
+})();
+
 // Tarayici pencerelerinde ustte yukleme cubugu.
 // - Navigasyon basladigi anda (main surecten gelen 'start' ile) gorunur.
 // - Yuzde, yukleme ilerledikce kademeli olarak dolar (yaklasik/oransal).
