@@ -40,9 +40,11 @@
 })();
 
 // ---- Ic baglantilari ayni pencerede ac ----
-// DarkOrbit backpage'i bazi butonlarda window.open(url, '_blank') kullaniyor;
-// bunlar sayfanin parcasi (dock/shop item, mesaj yazma, profil arama sonucu,
-// haber linkleri...). Yeni pencere acmak yerine ayni pencerede gezinilir.
+// DarkOrbit backpage'i bazi butonlarda yeni pencere istiyor:
+//   window.open(url, '_blank')        -> orn. shop item, profil arama, payment linki
+//   <a target="_blank">               -> orn. baslik cubugundaki /p/... butonu
+//   <form target="_blank"> submit     -> orn. captcha dogrulama formu (auction)
+// Bunlar sayfanin parcasi; yeni pencere acmak yerine ayni pencerede gezinilir.
 // Kural:
 //   - ayni origin ya da *.darkorbit.com  + boyut verilmemis + isim bos/_blank
 //        -> AYNI pencere (window.open cagiran koda window'u geri dondurur)
@@ -79,10 +81,16 @@
       '}catch(e){return false;}' +
     '}' +
     'function hasSize(f){return /(^|[,\\s])(width|height)\\s*=/i.test(String(f||""));}' +
+    'function isPopupTarget(t){' +
+      't=String(t||"").toLowerCase();' +
+      'return !!t&&t!=="_self"&&t!=="_top"&&t!=="_parent";' +
+    '}' +
+    'function log(s){try{console.log("[astra] "+s);}catch(e){}}' +
+    // 1) window.open(url, '_blank') / window.open(url)
     'var patched=function(url,name,features){' +
       'var nm=String(name||"").toLowerCase();' +
       'if(url&&isInternal(url)&&!hasSize(features)&&(nm===""||nm==="_blank"||nm==="_new")){' +
-        'try{console.log("[astra] same-window: "+url);}catch(e){}' +
+        'log("same-window: "+url);' +
         'try{window.location.assign(String(url));}catch(e){}' +
         'return window;' +
       '}' +
@@ -90,6 +98,44 @@
     '};' +
     'patched.__astraSameWindow=true;' +
     'window.open=patched;' +
+    // 2) <a target="_blank"> (target property, <base target> dahil)
+    'document.addEventListener("click",function(ev){' +
+      'try{' +
+        // Kullanici acikca yeni pencerede istiyorsa (orta tik / Ctrl+tik) dokunma.
+        'if(ev.button!==0||ev.ctrlKey||ev.metaKey||ev.shiftKey||ev.altKey)return;' +
+        'var el=ev.target;' +
+        'while(el&&el!==document&&!(el.tagName==="A"||el.tagName==="AREA"))el=el.parentNode;' +
+        'if(!el||el===document)return;' +
+        'if(!isPopupTarget(el.target))return;' +
+        'if(!el.href||!isInternal(el.href))return;' +
+        'el.target="_self";' +
+        'log("same-window link: "+el.href);' +
+      '}catch(e){}' +
+    '},true);' +
+    // 3) <form target="_blank"> submit (POST govdesi korunur, sadece hedef degisir)
+    'document.addEventListener("submit",function(ev){' +
+      'try{' +
+        'var f=ev.target;' +
+        'if(!f||String(f.tagName).toUpperCase()!=="FORM")return;' +
+        'if(!isPopupTarget(f.target))return;' +
+        'if(!isInternal(f.getAttribute("action")||location.href))return;' +
+        'f.target="_self";' +
+        'log("same-window form: "+(f.getAttribute("action")||location.href));' +
+      '}catch(e){}' +
+    '},true);' +
+    // 4) jQuery .submit() / native form.submit(): submit olayi tetiklenmez
+    'try{' +
+      'var origSubmit=HTMLFormElement.prototype.submit;' +
+      'HTMLFormElement.prototype.submit=function(){' +
+        'try{' +
+          'if(isPopupTarget(this.target)&&isInternal(this.getAttribute("action")||location.href)){' +
+            'this.target="_self";' +
+            'log("same-window form.submit: "+(this.getAttribute("action")||location.href));' +
+          '}' +
+        '}catch(e){}' +
+        'return origSubmit.apply(this,arguments);' +
+      '};' +
+    '}catch(e){}' +
   '})();';
 
   try {

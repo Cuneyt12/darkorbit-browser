@@ -436,6 +436,22 @@ function diagNote(win, note) {
   try { win.__diag.notes.push(new Date().toISOString() + ' ' + note); } catch (e) { /* ignore */ }
 }
 
+// Yeni pencere kararlarini dosyaya yaz (hangi buton neden yeni pencere acti
+// gorulebilsin). %APPDATA%\Astra Browser\popups.log
+function logPopup(win, url, frameName, disposition, features) {
+  try {
+    const file = path.join(app.getPath('appData'), 'Astra Browser', 'popups.log');
+    try {
+      if (fs.statSync(file).size > 512 * 1024) fs.renameSync(file, file + '.old');
+    } catch (e) { /* dosya yok */ }
+    const opener = (win && !win.isDestroyed()) ? win.webContents.getURL() : '-';
+    fs.appendFileSync(file,
+      new Date().toISOString() + '\t' + opener + '\t=>\t' + url
+      + '\tname=' + (frameName || '') + '\tdisp=' + (disposition || '') + '\t' + (features || '') + '\n',
+      'utf8');
+  } catch (e) { /* ignore */ }
+}
+
 // ---- Sayfa kaynakli yenileme dongusu korumasi ----
 // DarkOrbit backpage'inde (indexInternal.es?action=internalStart) haber blogunda
 // sunucudan suresi gecmis bir geri sayim gelirse sayfadaki printTime() fonksiyonu
@@ -885,8 +901,8 @@ function createBrowserWindow(initialUrl, partition, creds) {
   installReloadGuard(win);
 
   // window.open / target=_blank -> YENI pencere, ama AYNI oturum (ayni hesap)
-  // Not: ic (darkorbit) baglantilar buraya hic gelmez; preload onlari ayni
-  // pencerede acar (bkz. browser-preload.js --astra-same-window).
+  // Not: ic (darkorbit) baglantilar buraya genelde hic gelmez; preload onlari
+  // ayni pencereye cevirir (bkz. browser-preload.js --astra-same-window).
   win.webContents.on('new-window', (e, url, frameName, disposition, options, features) => {
     e.preventDefault();
     if (!isHttp(url)) {
@@ -896,6 +912,7 @@ function createBrowserWindow(initialUrl, partition, creds) {
     console.log('new window: ' + url
       + (frameName && frameName !== '_blank' ? ' (name=' + frameName + ')' : '')
       + (features ? ' [' + features + ']' : ''));
+    logPopup(win, url, frameName, disposition, features);
     createBrowserWindow(url, part);
   });
 
