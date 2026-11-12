@@ -86,11 +86,16 @@
       'return !!t&&t!=="_self"&&t!=="_top"&&t!=="_parent";' +
     '}' +
     'function log(s){try{console.log("[astra] "+s);}catch(e){}}' +
-    // 1) window.open(url, '_blank') / window.open(url)
+    // 1) window.open(url) / window.open(url,'_blank') / window.open(url,'_self')
+    // Not: Electron window.open(url,'_self') icin bile yeni pencere aciyor
+    // (dogrulandi: name=_self ile new-window geliyor). Bu yuzden _self/_top/_parent
+    // da burada ayni pencereye cevrilir.
     'var patched=function(url,name,features){' +
       'var nm=String(name||"").toLowerCase();' +
-      'if(url&&isInternal(url)&&!hasSize(features)&&(nm===""||nm==="_blank"||nm==="_new")){' +
-        'log("same-window: "+url);' +
+      'var sameName=(nm===""||nm==="_blank"||nm==="_new");' +
+      'var selfName=(nm==="_self"||nm==="_top"||nm==="_parent");' +
+      'if(url&&isInternal(url)&&(selfName||(sameName&&!hasSize(features)))){' +
+        'log("same-window: "+url+(selfName?" (target "+nm+")":""));' +
         'try{window.location.assign(String(url));}catch(e){}' +
         'return window;' +
       '}' +

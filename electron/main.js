@@ -909,6 +909,18 @@ function createBrowserWindow(initialUrl, partition, creds) {
       console.log('new-window ignored (non-http): ' + url);
       return;
     }
+    // Electron, window.open(url,'_self'/'_top'/'_parent') icin de new-window
+    // uretiyor (DarkOrbit do_redirect() tam olarak bunu yapiyor). Ayni pencereye yukle.
+    const targetName = String(frameName || '').toLowerCase();
+    if (targetName === '_self' || targetName === '_top' || targetName === '_parent') {
+      console.log('same-window (' + targetName + '): ' + url);
+      logPopup(win, url, frameName, disposition, features);
+      try {
+        win.loadURL(localizeUrl(url), { userAgent: FALLBACK_UA });
+        win.focus();
+      } catch (err) { /* ignore */ }
+      return;
+    }
     console.log('new window: ' + url
       + (frameName && frameName !== '_blank' ? ' (name=' + frameName + ')' : '')
       + (features ? ' [' + features + ']' : ''));
