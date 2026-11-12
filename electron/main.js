@@ -436,6 +436,48 @@ function diagNote(win, note) {
   try { win.__diag.notes.push(new Date().toISOString() + ' ' + note); } catch (e) { /* ignore */ }
 }
 
+// ---- Sayfa kaynakli yenileme dongusu korumasi ----
+// DarkOrbit backpage'inde (indexInternal.es?action=internalStart) haber blogunda
+// sunucudan suresi gecmis bir geri sayim gelirse sayfadaki printTime() fonksiyonu
+// location.reload() cagiriyor; yeni sayfada ayni suresi gecmis sayac geldigi icin
+// sayfa ~1 saniye arayla sonsuz yenileniyor.
+// Sayfa yuklendikten hemen sonra gelen "ayni URL'ye yeniden yukleme" isteklerini
+// engelliyoruz. Tarayici menusundeki "Reload" ve F5 webContents.reload() kullandigi
+// icin bu korumadan etkilenmez; farkli URL'lere gezinme de engellenmez.
+function installReloadGuard(win) {
+  let lastFinish = 0;
+  let armedUrl = null; // kendini yenileme dongusu tespit edilen sayfa
+  let blocked = 0;
+
+  const norm = (u) => {
+    try { return new URL(u).href; } catch (e) { return String(u || ''); }
+  };
+
+  win.webContents.on('did-finish-load', () => {
+    lastFinish = Date.now();
+    // Baska bir sayfaya gidildiyse korumayi sifirla.
+    if (armedUrl && norm(win.webContents.getURL()) !== armedUrl) armedUrl = null;
+  });
+
+  win.webContents.on('will-navigate', (event, url) => {
+    const target = norm(url);
+    const current = norm(win.webContents.getURL());
+    if (target !== current) return; // farkli sayfaya gezinme serbest
+    const dt = lastFinish ? Date.now() - lastFinish : -1;
+    // Sayfa yuklendikten hemen sonra ayni URL'ye donus veya daha once dongu
+    // tespit edilmis bir sayfada tekrar ayni URL'ye donus: sayfa kaynakli reload.
+    const looping = armedUrl === current || (dt >= 0 && dt <= 5000);
+    if (!looping) return;
+    event.preventDefault();
+    armedUrl = current;
+    blocked++;
+    if (blocked <= 3) {
+      console.log('Reload loop guard: blocked self-reload #' + blocked + ' (' + dt + 'ms after load)');
+      diagNote(win, 'reload loop guard blocked self-reload #' + blocked + ' (' + dt + 'ms)');
+    }
+  });
+}
+
 // Backpage HTML'i sunucudan "tr" olarak geliyor (ulke sunuculari). Istemci dilini
 // bu HTML'deki flashvar belirledigi icin yanit govdesini CDP ile yeniden yaziyoruz:
 //   "lang":"tr"  ->  "lang":"de"
@@ -828,6 +870,7 @@ function createBrowserWindow(initialUrl, partition, creds) {
   win.on('page-title-updated', (e) => e.preventDefault());
 
   installBackpageHook(win);
+  installReloadGuard(win);
 
   // window.open / target=_blank -> YENI pencere, ama AYNI oturum (ayni hesap)
   win.webContents.on('new-window', (e, url) => {
