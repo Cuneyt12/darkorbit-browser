@@ -14,6 +14,13 @@ module.exports = async function (context) {
     const exe = path.join(appOutDir, 'Astra Browser.exe');
     const icon = path.join(__dirname, 'icon.ico');
 
+    // ESKI HALI: dosya surumu sabit "1.0.0.0" yaziliyordu (package.json surumuyle
+    // uyusmuyordu; exe ozelliklerinde hep 1.0.0.0 gorunuyordu).
+    // YENI: surum package.json'dan alinir (orn. 1.0.7 -> "1.0.7.0").
+    const v = String(context.packager.appInfo.version || '1.0.0').split('.');
+    while (v.length < 4) v.push('0');
+    const fileVersion = v.slice(0, 4).join('.');
+
     const rcedit = path.join(
       __dirname, '..', 'node_modules', 'rcedit', 'bin', 'rcedit-x64.exe'
     );
@@ -25,8 +32,8 @@ module.exports = async function (context) {
     execFileSync(rcedit, [
       exe,
       '--set-icon', icon,
-      '--set-file-version', '1.0.0.0',
-      '--set-product-version', '1.0.0.0',
+      '--set-file-version', fileVersion,
+      '--set-product-version', fileVersion,
       '--set-version-string', 'ProductName', 'Astra Browser',
       '--set-version-string', 'FileDescription', 'Astra Browser',
       '--set-version-string', 'CompanyName', 'Cuneyt',

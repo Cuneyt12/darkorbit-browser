@@ -15,12 +15,21 @@
 //    "Astra Browser.exe" --selftest
 // ============================================================
 
-const { app, BrowserWindow, session, Menu, MenuItem, clipboard, ipcMain, net } = require('electron');
+const { app, BrowserWindow, session, Menu, MenuItem, clipboard, ipcMain, net, shell } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
 const http = require('http');
 const nodeNet = require('net');
+
+// hCaptcha gibi sitelerin iframe icinde gordugu navigator.userAgent Electron varsayilani
+// olmasin. Electron UA'sindaki "Electron" kelimesi hCaptcha tarafindan bot sinyali
+// olarak isaretleniyor (hsw.js: /Electron|UnrealEngine|Valve Steam Client/).
+// session.setUserAgent / loadURL userAgent sadece ana sayfaya uygulaniyor; cross-origin
+// iframe (OOPIF) app.userAgentFallback degerini kullaniyor.
+// Gercek Chromium surumuyle (87.0.4280.141) uyumlu, Electron ifadesi olmayan UA:
+// boylece hem Electron tespiti elenir hem UA/JS ozellik uyumsuzlugu olusmaz.
+app.userAgentFallback = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/87.0.4280.141 Safari/537.36';
 
 const accounts = require('./accounts');
 const { attachAutoLogin } = require('./login');
@@ -71,7 +80,7 @@ function parseArgs(argv) {
   const out = {
     dosid: null, url: null, instance: null, selftest: false,
     captcha: false, client: null, resultFile: null, timeout: 120000,
-    width: 430, height: 650, lang: null,
+    width: 900, height: 700, lang: null,
     proxyHost: null, proxyPort: null, proxyUser: null, proxyPass: null, proxyType: null
   };
   for (let i = 0; i < argv.length; i++) {
@@ -229,6 +238,12 @@ function startThrottleProxy(opts) {
       up.on('data', (chunk) => {
         if (settled) return;
         buf = Buffer.concat([buf, chunk]);
+        // ESKI HALI: header bitene kadar beklerdi. SOCKS5-only upstream'e HTTP
+        // CONNECT gonderilince sunucu cop byte donup susar; her deneme 25 sn
+        // timeout beklerdi (10 deneme = dakikalarca siyah ekran).
+        // YENI: ilk baytlar 'HTTP/1.' degilse protokol uyusmazligi -> retry
+        // YOK, aninda 502 -> Chromium hata gorur -> fallback (socks5) tetiklenir.
+        if (!buf.slice(0, 8).toString('latin1').startsWith('HTTP/1.')) { retry(400); return; }
         const hdrEnd = buf.indexOf('\r\n\r\n');
         if (hdrEnd < 0) { if (buf.length > 16384) retry(0); return; }
         const hdr = buf.slice(0, hdrEnd).toString('latin1');
@@ -303,6 +318,210 @@ function startThrottleProxy(opts) {
       up.on('error', () => { try { clientSocket.destroy(); } catch (e) { /* ignore */ } });
     }, () => {
       try { clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch (e) { /* ignore */ }
+    });
+  });
+
+  return new Promise((resolve) => {
+    server.on('error', () => resolve(null));
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      resolve({
+        port,
+        close: () => { try { server.close(); } catch (e) { /* ignore */ } }
+      });
+    });
+  });
+}
+
+// ---- Yerel SOCKS5 relay'i ----
+// Chromium, SOCKS5 proxy'lerde username/password (RFC 1929) kimlik dogrulamasini
+// desteklemez; kimlik dogrulamali proxy'lerde no-auth el sikismasi kabul edilse
+// bile CONNECT "rep=2 (connection not allowed)" ile reddedilir ve Chromium
+// ERR_SOCKS_CONNECTION_FAILED alir. Bu relay bu acigi kapatir:
+//   Chromium -> 127.0.0.1:<port> (no-auth SOCKS5, yerel)
+//   relay -> upstream proxy (SOCKS5 + RFC 1929 auth) -> hedef
+// Gelen el sikismasi ve CONNECT elle cozulur; upstream'e ayni hedef (domain/IP
+// ham baytlariyla) iletilir. (Bot tarafindaki Socks5SocketFactory'nin Node karsiligi.)
+function startSocksRelay(opts) {
+  const upHost = opts.host;
+  const upPort = Number(opts.port);
+  const user = opts.user || '';
+  const pass = opts.pass || '';
+  const idleMs = Math.max(2000, Number(opts.idleMs) || 8000);
+
+  // Upstream'e SOCKS5 baglantisi acar: greeting -> (auth) -> CONNECT -> tunel.
+  const connectUpstream = (target, onUp, onFail) => {
+    const attempt = (n) => {
+      const up = nodeNet.connect(upPort, upHost);
+      let buf = Buffer.alloc(0);
+      let settled = false;
+      let phase = 'greet';
+      let need = 2;
+      const fail = (retriable) => {
+        if (settled) return;
+        settled = true;
+        try { up.destroy(); } catch (e) { /* ignore */ }
+        if (retriable && n < 10) { setTimeout(() => attempt(n + 1), 300 + n * 400); return; }
+        onFail();
+      };
+      const write = (b) => { try { up.write(b); } catch (e) { fail(false); } };
+      const sendConnect = () => {
+        // ATYP ve adres baytlari istemciden geldigi gibi iletilir
+        // (domain ise proxy kendi DNS'ini yapar, IP ise dogrudan baglanir).
+        phase = 'replyHead'; need = 4;
+        const req = Buffer.concat([
+          Buffer.from([0x05, 0x01, 0x00, target.atyp]), target.addrBytes,
+          Buffer.from([(target.port >> 8) & 0xFF, target.port & 0xFF])
+        ]);
+        write(req);
+      };
+      up.setTimeout(15000, () => fail(true));
+      up.on('error', () => fail(true));
+      up.on('connect', () => {
+        const methods = (user || pass) ? [0x00, 0x02] : [0x00];
+        write(Buffer.concat([Buffer.from([0x05, methods.length]), Buffer.from(methods)]));
+      });
+      up.on('data', (chunk) => {
+        if (settled) return;
+        buf = Buffer.concat([buf, chunk]);
+        if (buf.length < need) return;
+        if (phase === 'greet') {
+          const ver = buf[0]; const method = buf[1];
+          buf = buf.slice(2); need = 2;
+          if (ver !== 0x05 || method === 0xFF) { fail(false); return; }
+          if (method === 0x00) { sendConnect(); return; }
+          if (method === 0x02 && (user || pass)) {
+            const u = Buffer.from(user, 'utf8');
+            const p = Buffer.from(pass, 'utf8');
+            phase = 'auth';
+            write(Buffer.concat([Buffer.from([0x01, u.length]), u, Buffer.from([p.length]), p]));
+            return;
+          }
+          fail(false); return;
+        }
+        if (phase === 'auth') {
+          if (buf[0] !== 0x01 || buf[1] !== 0x00) { fail(false); return; }
+          buf = buf.slice(2);
+          sendConnect(); return;
+        }
+        if (phase === 'replyHead') {
+          const rep = buf[1];
+          const atyp = buf[3];
+          if (rep !== 0x00) {
+            // 2/5/6 = red/tunel limiti -> retry edilebilir; 1/3/4/7/8 = kalici hata.
+            fail(rep === 0x02 || rep === 0x05 || rep === 0x06);
+            return;
+          }
+          if (atyp === 0x01) { buf = buf.slice(4 + 4 + 2); finishTunnel(buf); return; }
+          if (atyp === 0x04) { buf = buf.slice(4 + 16 + 2); finishTunnel(buf); return; }
+          if (atyp === 0x03) { phase = 'replyDom'; need = 1; buf = buf.slice(4); return; }
+          fail(false); return;
+        }
+        if (phase === 'replyDom') {
+          const dlen = buf[0];
+          need = 1 + dlen + 2;
+          if (buf.length < need) return;
+          buf = buf.slice(need);
+          finishTunnel(buf); return;
+        }
+      });
+      const finishTunnel = (rest) => {
+        settled = true;
+        up.setTimeout(0);
+        up.removeAllListeners('data');
+        up.removeAllListeners('error');
+        onUp(up, rest);
+      };
+    };
+    attempt(0);
+  };
+
+  // Chromium'un baglandigi yerel no-auth SOCKS5 sunucusu.
+  const server = nodeNet.createServer((client) => {
+    let buf = Buffer.alloc(0);
+    let phase = 'greet';
+    let need = 3;
+    let reqAtyp = 0;
+    let up = null;
+    let closed = false;
+    client.on('error', () => { closed = true; });
+    client.on('close', () => {
+      closed = true;
+      if (up) { try { up.destroy(); } catch (e) { /* ignore */ } }
+    });
+    const reply = (rep) => {
+      // BND.ADDR 0.0.0.0:0 ile standart cevap (basari: 0x00, red: 0x05, vs).
+      try { client.write(Buffer.from([0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0])); } catch (e) { /* ignore */ }
+      if (rep !== 0x00) { try { client.end(); } catch (e) { /* ignore */ } }
+    };
+    const keepAliveWatch = (c, u) => {
+      let timer = null;
+      const touch = () => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          try { u.destroy(); } catch (e) { /* ignore */ }
+          try { c.destroy(); } catch (e) { /* ignore */ }
+        }, idleMs);
+      };
+      c.on('data', touch);
+      u.on('data', touch);
+      touch();
+    };
+    client.on('data', (chunk) => {
+      if (closed) return;
+      buf = Buffer.concat([buf, chunk]);
+      if (buf.length < need) return;
+      if (phase === 'greet') {
+        const nMethods = buf[1];
+        need = 2 + nMethods;
+        if (buf.length < need) return;
+        // Yerel tarafta her zaman no-auth kabul edilir; auth upstream'e aittir.
+        // (Greeting yaniti TAM 2 byte olmalidir; fazlasi CONNECT cevabinin
+        // basina kayar ve Chromium ver=0x00 gorup hata verir.)
+        try { client.write(Buffer.from([0x05, 0x00])); } catch (e) { return; }
+        buf = buf.slice(need);
+        phase = 'req'; need = 5;
+        return;
+      }
+      if (phase === 'req') {
+        if (buf[0] !== 0x05 || buf[1] !== 0x01) { reply(0x07); return; }
+        reqAtyp = buf[3];
+        if (reqAtyp === 0x01) need = 10;
+        else if (reqAtyp === 0x04) need = 22;
+        else if (reqAtyp === 0x03) need = 5 + buf[4] + 2;
+        else { reply(0x08); return; }
+        if (buf.length < need) return;
+        // Tam CONNECT istegi elimizde: hedefi cikar ve upstream'e ac.
+        let host = '';
+        let addrBytes;
+        if (reqAtyp === 0x03) {
+          host = buf.slice(5, 5 + buf[4]).toString('latin1');
+          addrBytes = buf.slice(4, 5 + buf[4]);
+        } else if (reqAtyp === 0x01) {
+          host = buf[4] + '.' + buf[5] + '.' + buf[6] + '.' + buf[7];
+          addrBytes = buf.slice(4, 8);
+        } else {
+          addrBytes = buf.slice(4, 20);
+        }
+        const port = buf.readUInt16BE(need - 2);
+        const rest = buf.slice(need);
+        phase = 'pipe';
+        connectUpstream({ host, port, atyp: reqAtyp, addrBytes }, (upSock, upRest) => {
+          if (closed) { try { upSock.destroy(); } catch (e) { /* ignore */ } return; }
+          up = upSock;
+          reply(0x00);
+          if (upRest && upRest.length) { try { client.write(upRest); } catch (e) { /* ignore */ } }
+          if (rest && rest.length) { try { upSock.write(rest); } catch (e) { /* ignore */ } }
+          upSock.pipe(client);
+          client.pipe(upSock);
+          keepAliveWatch(client, upSock);
+          upSock.on('close', () => { try { client.destroy(); } catch (e) { /* ignore */ } });
+          upSock.on('error', () => { try { client.destroy(); } catch (e) { /* ignore */ } });
+        }, () => {
+          if (!closed) reply(0x05); // 502 yerine SOCKS red yaniti (Chromium dogru hata gorur)
+        });
+        return;
+      }
     });
   });
 
@@ -1111,13 +1330,36 @@ async function runCaptchaMode(cfg) {
       cfg.proxyHost + ':' + cfg.proxyPort + ' (429 retry, bosta ' +
       (Number(process.env.ASTRA_PROXY_IDLE_MS) || 8000) + 'ms sonra tunel kapanir)');
   }
+  // YENI: SOCKS5 relay her zaman kurulur (proxy varsa). Chromium socks5'te
+  // RFC 1929 auth yapamadigi icin dogrudan upstream kullanilmaz; auth'lu
+  // upstream baglantisi bu yerel no-auth relay uzerinden kurulur.
+  // (http birincilken bos bekler; fallback socks5'e gecerse devreye girer.)
+  const relay = (cfg.proxyHost && cfg.proxyPort)
+    ? await startSocksRelay({
+      host: cfg.proxyHost,
+      port: cfg.proxyPort,
+      user: cfg.proxyUser,
+      pass: cfg.proxyPass,
+      idleMs: Number(process.env.ASTRA_PROXY_IDLE_MS) || 8000
+    })
+    : null;
+  if (relay) {
+    console.log('Socks5 relay: 127.0.0.1:' + relay.port + ' -> ' +
+      cfg.proxyHost + ':' + cfg.proxyPort + ' (RFC 1929 auth upstream)');
+  }
   const applyProxy = async () => {
     if (!proxyTypes.length) return;
     const type = proxyTypes[proxyIdx];
     try {
+      // ESKI HALI: socks5 dogrudan upstream'e baglanirdi; auth'lu proxy'lerde
+      // no-auth CONNECT reddedildigi icin ERR_SOCKS_CONNECTION_FAILED alinirdi.
+      // YENI: socks5 her zaman yerel relay uzerinden (Chromium no-auth, auth
+      // relay'de upstream'e karsi yapilir).
       const rules = (type === 'http' && throttle)
         ? 'http://127.0.0.1:' + throttle.port
-        : type + '://' + cfg.proxyHost + ':' + cfg.proxyPort;
+        : (type === 'socks5' && relay)
+          ? 'socks5://127.0.0.1:' + relay.port
+          : type + '://' + cfg.proxyHost + ':' + cfg.proxyPort;
       await ses.setProxy({ proxyRules: rules });
       console.log('Proxy: ' + rules);
     } catch (e) {
@@ -1132,6 +1374,7 @@ async function runCaptchaMode(cfg) {
   let done = false;
   let timer = null;
   let poll = null;
+  let countdownTimer = null;
   let noCaptchaTimer = null;
   let currentIp = '';
   const finish = (text, delayMs) => {
@@ -1139,6 +1382,7 @@ async function runCaptchaMode(cfg) {
     done = true;
     if (poll) clearInterval(poll);
     if (timer) clearTimeout(timer);
+    if (countdownTimer) clearInterval(countdownTimer);
     if (noCaptchaTimer) clearTimeout(noCaptchaTimer);
     // Token disindaki sonuclara Astra'nin cikis IP'sini ekle (bot loglar).
     let out = text;
@@ -1146,18 +1390,20 @@ async function runCaptchaMode(cfg) {
     try { if (resultFile) fs.writeFileSync(resultFile, out, 'utf8'); } catch (e) { /* ignore */ }
     try { console.log(out); } catch (e) { /* ignore */ }
     try { if (throttle) throttle.close(); } catch (e) { /* ignore */ }
+    try { if (relay) relay.close(); } catch (e) { /* ignore */ }
     setTimeout(() => { try { app.quit(); } catch (e) { /* ignore */ } }, delayMs === undefined ? 200 : delayMs);
   };
 
   const win = new BrowserWindow({
-    width: cfg.width || 430,
-    height: cfg.height || 650,
+    width: cfg.width || 480,
+    height: cfg.height || 560,
     title: 'DarkOrbit Captcha',
     icon: ICON_PATH,
     backgroundColor: '#000000',
     autoHideMenuBar: true,
     resizable: true,
     center: true,
+    alwaysOnTop: true,
     webPreferences: {
       partition,
       plugins: true,
@@ -1239,12 +1485,21 @@ async function runCaptchaMode(cfg) {
   }
 
   const refreshIp = async () => {
-    currentIp = await egressIP(ses, cfg.proxyUser, cfg.proxyPass);
+    // ESKI HALI: egressIP'in zaman siniri yoktu; asili proxy'de (tunel
+    // kurulamadiginda) bu await sonsuza kadar bekler ve sayfa hic yuklenmezdi
+    // (siyah ekranin ikinci sebebi). YENI: 8 sn'de sonuc yoksa sayfaya gecilir.
+    currentIp = await Promise.race([
+      egressIP(ses, cfg.proxyUser, cfg.proxyPass),
+      new Promise((r) => setTimeout(() => r(''), 8000))
+    ]);
     if (!currentIp && !win.isDestroyed()) {
       // net.request proxy'yi gecemezse sayfa icinden dene (ayni oturum/proxy).
       try {
-        const ip = await win.webContents.executeJavaScript(
-          'fetch("https://api.ipify.org").then(function(r){return r.text();}).catch(function(){return "";})', true);
+        const ip = await Promise.race([
+          win.webContents.executeJavaScript(
+            'fetch("https://api.ipify.org").then(function(r){return r.text();}).catch(function(){return "";})', true),
+          new Promise((r) => setTimeout(() => r(''), 8000))
+        ]);
         currentIp = String(ip || '').trim();
       } catch (e) { /* ignore */ }
     }
@@ -1269,6 +1524,12 @@ async function runCaptchaMode(cfg) {
   await refreshIp();
 
   timer = setTimeout(() => finish('[captchaFailed]timeout'), timeoutMs);
+  const titleDeadline = Date.now() + timeoutMs;
+  countdownTimer = setInterval(() => {
+    if (done || win.isDestroyed()) return;
+    const remaining = Math.max(0, Math.ceil((titleDeadline - Date.now()) / 1000));
+    try { win.setTitle('DarkOrbit Captcha - ' + remaining + 's' + (currentIp ? ' - IP ' + currentIp : '')); } catch (e) {}
+  }, 1000);
 
   // Captcha iframe'i (hCaptcha) sayfa yuklendikten SONRA olusuyor; bu yuzden
   // scroll ve "captcha var mi" kontrolu birkac saniye boyunca tekrarlanir.
@@ -1304,6 +1565,8 @@ async function runCaptchaMode(cfg) {
         var v = (els[i].value || '').trim();
         if (v.length > 20) { tok = v; break; }
       }
+      if (!tok) { try { if (window.hcaptcha && hcaptcha.getResponse) tok = (hcaptcha.getResponse() || '').trim(); } catch (e) {} }
+      if (!tok) { try { if (window.grecaptcha && grecaptcha.getResponse) tok = (grecaptcha.getResponse() || '').trim(); } catch (e) {} }
     } catch (e) {}
     var checkbox = null;
     var challengeOpen = false;
@@ -1330,6 +1593,13 @@ async function runCaptchaMode(cfg) {
     if (!st || st.token || st.challengeOpen || !st.checkbox) return;
     autoClickDone = true;
 
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    const rnd = (a, b) => a + Math.random() * (b - a);
+    const tx = st.checkbox.x;
+    const ty = st.checkbox.y;
+    // Insan benzeri kavisli fare akisi CDP Input.dispatchMouseEvent ile gonderilir
+    // (sendInputEvent OOPIF icindeki hCaptcha kutusuna ulasmadi; CDP koordinatlari
+    // viewport CSS px oldugu icin getBoundingClientRect ile birebir uyusuyor).
     const dbg = win.webContents.debugger;
     let attachedHere = false;
     try {
@@ -1338,11 +1608,6 @@ async function runCaptchaMode(cfg) {
       console.log('Auto-click: debugger attach failed: ' + e.message);
       return;
     }
-
-    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
-    const rnd = (a, b) => a + Math.random() * (b - a);
-    const tx = st.checkbox.x;
-    const ty = st.checkbox.y;
     const send = (type, x, y, buttons, clickCount) => dbg.sendCommand('Input.dispatchMouseEvent', {
       type,
       x: Math.round(x),
@@ -1351,23 +1616,44 @@ async function runCaptchaMode(cfg) {
       buttons: buttons | 0,
       clickCount: clickCount | 0
     }).catch(() => {});
+    const move = (x, y) => send('mouseMoved', x, y, 0, 0);
 
     try {
-      // Imleci kutunun alt tarafindan baslatip kucuk adimlarla kutuya gotur.
-      const sx = Math.max(8, tx - rnd(70, 150));
-      const sy = ty + rnd(90, 170);
-      const steps = 9;
+      try { win.focus(); } catch (e) { /* ignore */ }
+      let cw = 900, ch = 700;
+      try { const b = win.getContentBounds(); cw = b.width; ch = b.height; } catch (e) { /* ignore */ }
+      // Baslangic: kutunun alt-sol/sag tarafinda rastgele bir nokta.
+      const side = Math.random() < 0.5 ? -1 : 1;
+      const sx = Math.min(Math.max(8, tx + side * rnd(90, 220)), Math.max(8, cw - 8));
+      const sy = Math.min(Math.max(ty + rnd(110, 210), 20), Math.max(20, ch - 20));
+      // Rastgele kontrol noktalariyla Bezier egrisi (duz cizgi degil).
+      const c1x = sx + (tx - sx) * 0.35 + rnd(-60, 60);
+      const c1y = sy + rnd(-90, 30);
+      const c2x = tx + rnd(-70, 70);
+      const c2y = ty + rnd(30, 110);
+      move(sx, sy);
+      await wait(rnd(90, 190));
+      const steps = Math.round(rnd(26, 38));
       for (let i = 1; i <= steps; i++) {
         const t = i / steps;
-        await send('mouseMoved', sx + (tx - sx) * t + rnd(-3, 3), sy + (ty - sy) * t + rnd(-3, 3), 0, 0);
-        await wait(rnd(25, 65));
+        const e = t * t * (3 - 2 * t); // ease-in-out
+        const u = 1 - e;
+        const x = u * u * u * sx + 3 * u * u * e * c1x + 3 * u * e * e * c2x + e * e * e * tx;
+        const y = u * u * u * sy + 3 * u * u * e * c1y + 3 * u * e * e * c2y + e * e * e * ty;
+        move(x + rnd(-1.5, 1.5), y + rnd(-1.5, 1.5));
+        await wait(rnd(9, 28));
       }
-      await send('mouseMoved', tx + rnd(-1, 1), ty + rnd(-1, 1), 0, 0);
-      await wait(rnd(120, 260));
-      await send('mousePressed', tx, ty, 1, 1);
-      await wait(rnd(55, 120));
-      await send('mouseReleased', tx, ty, 0, 1);
-      console.log('Auto-click: checkbox at ' + tx + ',' + ty);
+      // Kutu uzerine hafif yaklasma + kucuk duraksama, sonra bas-birak.
+      move(tx + rnd(-2, 2), ty + rnd(-2, 2));
+      await wait(rnd(160, 360));
+      const dx = tx + rnd(-1, 1);
+      const dy = ty + rnd(-1, 1);
+      move(dx, dy);
+      await wait(rnd(40, 90));
+      await send('mousePressed', dx, dy, 1, 1);
+      await wait(rnd(70, 140));
+      await send('mouseReleased', dx, dy, 0, 1);
+      console.log('Auto-click: checkbox at ' + Math.round(tx) + ',' + Math.round(ty));
 
       try {
         await win.webContents.executeJavaScript(`(function(){
@@ -1379,6 +1665,7 @@ async function runCaptchaMode(cfg) {
           document.body.appendChild(d);
         })();`, true);
       } catch (e) { /* ignore */ }
+      await wait(120);
     } catch (e) {
       console.log('Auto-click failed: ' + e.message);
     } finally {
@@ -1405,7 +1692,7 @@ async function runCaptchaMode(cfg) {
           if (done || win.isDestroyed()) return;
           try {
             const p = await win.webContents.executeJavaScript(pageProbe, true);
-            if (p.hasFrame) { scrollToCaptcha(); setTimeout(autoClickCaptcha, 900); return; }
+            if (p.hasFrame) { scrollToCaptcha(); setTimeout(autoClickCaptcha, 3000); return; }
             if (attempt >= 6) {
               try {
                 await win.webContents.executeJavaScript(`(function(){
@@ -1453,8 +1740,33 @@ async function runCaptchaMode(cfg) {
       await win.webContents.executeJavaScript(`(function(){
         try {
           document.addEventListener('submit', function(e){ e.preventDefault(); }, true);
-          var box = document.querySelector('.bgcdw_captcha') || document.querySelector('.h-captcha');
-          if (box) box.scrollIntoView({ block: 'center' });
+          var all = document.querySelectorAll('.bgcdw_captcha, .h-captcha');
+          var box = null;
+          for (var i = 0; i < all.length; i++) {
+            var r = all[i].getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.y > -50) box = all[i];
+          }
+          if (!box) box = document.querySelector('.bgcdw_captcha') || document.querySelector('.h-captcha');
+          if (!box) return;
+          // captcha-modal mantigi: sayfanin geri kalanini gizle, sadece captcha kutusu kalsin.
+          var node = box;
+          while (node && node.parentElement && node !== document.body) {
+            var p = node.parentElement;
+            for (var k = 0; k < p.children.length; k++) {
+              var sib = p.children[k];
+              if (sib === node) continue;
+              if (sib.id === 'astra-ip' || sib.id === 'astra-autoclick' || sib.id === 'astra-note') continue;
+              try { if (sib.querySelector && sib.querySelector('iframe[src*="hcaptcha"]')) continue; } catch (e) {}
+              try { sib.style.setProperty('display', 'none', 'important'); } catch (e) {}
+            }
+            node = p;
+          }
+          try {
+            document.body.style.setProperty('min-width', '0', 'important');
+            document.body.style.setProperty('overflow', 'hidden', 'important');
+            document.documentElement.style.setProperty('overflow', 'hidden', 'important');
+          } catch (e) {}
+          try { box.scrollIntoView({ block: 'center', inline: 'center' }); } catch (e) { try { box.scrollIntoView(); } catch (e2) {} }
         } catch (e) {}
       })();`, true);
     } catch (e) { /* ignore */ }
@@ -1472,7 +1784,7 @@ async function runCaptchaMode(cfg) {
         if (probe.hasBox && probe.boxH > 0) {
           clearInterval(iv);
           scrollToCaptcha();
-          if (probe.hasFrame) setTimeout(autoClickCaptcha, 1200);
+          if (probe.hasFrame) setTimeout(autoClickCaptcha, 3000);
         }
       } catch (e) { clearInterval(iv); }
     }, 500);
@@ -1484,7 +1796,9 @@ async function runCaptchaMode(cfg) {
     // -3 = ERR_ABORTED: baska bir navigasyon oncekini iptal etti, gercek hata degil.
     if (errorCode === -3) return;
     // Proxy tunnel hatalari: diger proxy protokolu ile bir kez daha dene.
-    const tunnelError = errorCode === -111 || errorCode === -336 || errorCode === -100 || errorCode === -118 || errorCode === -130;
+    // -120 = ERR_SOCKS_CONNECTION_FAILED (no-auth CONNECT reddi), -7 = ERR_TIMED_OUT
+    // (tunel kurulamadan asili kalan baglantilar da fallback'e dussun diye ekli).
+    const tunnelError = errorCode === -111 || errorCode === -336 || errorCode === -100 || errorCode === -118 || errorCode === -130 || errorCode === -120 || errorCode === -7;
     if (tunnelError && proxyTypes.length > 1 && proxyIdx < proxyTypes.length - 1) {
       proxyIdx++;
       console.log('Load failed (' + errorCode + '), proxy tipi tekrar deneniyor: ' + proxyTypes[proxyIdx]);
@@ -1511,18 +1825,43 @@ async function runCaptchaMode(cfg) {
   poll = setInterval(() => {
     if (done || win.isDestroyed()) return;
     win.webContents.executeJavaScript(`(function(){
+      var token = '';
       var els = document.querySelectorAll('textarea[name="h-captcha-response"], textarea[name="g-recaptcha-response"], input[name="h-captcha-response"], input[name="g-recaptcha-response"]');
       for (var i = 0; i < els.length; i++) {
         var v = (els[i].value || '').trim();
-        if (v.length > 20) return v;
+        if (v.length > 20) { token = v; break; }
       }
-      return '';
-    })();`, true).then((token) => {
-      if (token && token.length > 20) finish('[captchaResult]' + token);
+      if (!token) { try { if (window.hcaptcha && hcaptcha.getResponse) token = (hcaptcha.getResponse() || '').trim(); } catch (e) {} }
+      if (!token) { try { if (window.grecaptcha && grecaptcha.getResponse) token = (grecaptcha.getResponse() || '').trim(); } catch (e) {} }
+      var challenge = false;
+      if (!token) {
+        try {
+          var f = document.querySelectorAll('iframe[src*="hcaptcha"]');
+          for (var j = 0; j < f.length; j++) {
+            var s = String(f[j].src || '');
+            if (s.indexOf('frame=challenge') < 0) continue;
+            var r = f[j].getBoundingClientRect();
+            if (r.width > 0 && r.height > 0 && r.y > -500) { challenge = true; break; }
+          }
+        } catch (e) {}
+      }
+      return { token: token, challenge: challenge };
+    })();`, true).then((st) => {
+      if (!st || done) return;
+      if (st.token && st.token.length > 20) {
+        finish('[captchaResult]' + st.token);
+      } else if (st.challenge && autoClickEnabled) {
+        // Bot auto-click modunda resimli challenge cikti: pencereyi kapat ve
+        // botun sonraki captcha yontemine (Chrome) gecmesine izin ver.
+        console.log('Challenge appeared, switching to next captcha method');
+        finish('[captchaChallenge]', 300);
+      }
     }).catch(() => {});
   }, 500);
 
+  try { win.setAlwaysOnTop(true); } catch (e) { /* ignore */ }
   try { win.show(); win.focus(); } catch (e) { /* ignore */ }
+  try { shell.beep(); } catch (e) { /* ignore */ }
 
   try {
     const targetUrl = localizeUrl(cfg.url || 'https://www.darkorbit.com/');
@@ -1587,9 +1926,14 @@ function writeSettings(obj) {
   try { fs.writeFileSync(settingsPath(), JSON.stringify(obj, null, 2), 'utf8'); } catch (e) { /* ignore */ }
 }
 
-const enableGpu = process.argv.includes('--enable-gpu')
-  || process.env.ASTRA_GPU === '1'
-  || readSettings().hardwareAcceleration === true;
+// GPU tercihi: ASTRA_GPU ortam degiskeni (bot captcha acilisinda settings.json'daki
+// degeri garanti aktarmak icin) > --enable-gpu > settings.json.
+const gpuEnv = String(process.env.ASTRA_GPU || '').toLowerCase();
+const enableGpu = (gpuEnv === '1' || gpuEnv === 'true' || gpuEnv === 'yes' || gpuEnv === 'on')
+  ? true
+  : (gpuEnv === '0' || gpuEnv === 'false' || gpuEnv === 'no' || gpuEnv === 'off')
+    ? false
+    : (process.argv.includes('--enable-gpu') || readSettings().hardwareAcceleration === true);
 if (!enableGpu) {
   try { app.disableHardwareAcceleration(); } catch (e) { /* ignore */ }
   app.commandLine.appendSwitch('disable-gpu');
