@@ -549,7 +549,7 @@ const CAPTCHA_BLOCK_HOSTS = [
   'smartadserver.com', 'facebook.net', 'connect.facebook.net'
 ];
 
-function installCaptchaFilters(ses, diagDir) {
+function installCaptchaFilters(ses, diagDir, blockTrackers) {
   const logFile = diagDir ? path.join(diagDir, 'captcha_net.log') : '';
   const log = (line) => {
     if (!logFile) return;
@@ -559,7 +559,8 @@ function installCaptchaFilters(ses, diagDir) {
     ses.webRequest.onBeforeRequest((details, callback) => {
       let host = '';
       try { host = new URL(details.url).hostname.toLowerCase(); } catch (e) { host = ''; }
-      const blocked = !!host && CAPTCHA_BLOCK_HOSTS.some((h) => host === h || host.endsWith('.' + h));
+      const blocked = !!blockTrackers && !!host
+        && CAPTCHA_BLOCK_HOSTS.some((h) => host === h || host.endsWith('.' + h));
       log((blocked ? 'BLOCK ' : 'REQ ') + details.url);
       callback({ cancel: blocked });
     });
@@ -631,6 +632,38 @@ function applyLanguageCookie(ses) {
 function prepareLanguageSession(ses) {
   applyLanguageToSession(ses);
   return applyLanguageCookie(ses);
+}
+
+// Captcha modu istek basliklari:
+//  - Dil seciliyse Accept-Language normal moddaki gibi uygulanir.
+//  - hCaptcha alan adlarina giden TUM istekler (api.js, iframe HTML, checksiteconfig,
+//    hsw.js, getcaptcha...) gercek tarayici UA'si (app.userAgentFallback = Chrome/87)
+//    ile cikar. Aksi halde api.js/iframe istekleri BigpointClient/Unity gibi bot
+//    UA'lariyla gidiyor, iframe ici istekler ise Chrome/87 kullaniyordu; bu tutarsizlik
+//    bazi makinelerde hCaptcha'nin hsw adiminda sonsuz spinner'da kalmasina yol aciyor.
+function applyCaptchaRequestHeaders(ses) {
+  try {
+    ses.webRequest.onBeforeSendHeaders((details, callback) => {
+      const headers = details.requestHeaders || {};
+      try {
+        if (language) {
+          for (const key of Object.keys(headers)) {
+            if (key.toLowerCase() === 'accept-language') delete headers[key];
+          }
+          headers['Accept-Language'] = language.locale + ',' + language.code + ';q=0.9,en;q=0.8';
+        }
+        let host = '';
+        try { host = new URL(details.url).hostname.toLowerCase(); } catch (e) { host = ''; }
+        if (host === 'hcaptcha.com' || host.endsWith('.hcaptcha.com')) {
+          for (const key of Object.keys(headers)) {
+            if (key.toLowerCase() === 'user-agent') delete headers[key];
+          }
+          headers['User-Agent'] = app.userAgentFallback;
+        }
+      } catch (e) { /* ignore */ }
+      callback({ requestHeaders: headers });
+    });
+  } catch (e) { /* ignore */ }
 }
 
 // ---- Tanilama (yalnizca ASTRA_DIAG_DIR verildiginde) ----
@@ -1304,8 +1337,12 @@ async function runCaptchaMode(cfg) {
   const ua = c.includes('unity') ? 'DarkOrbit Unity Client 1.1.115' : 'BigpointClient/1.6.9';
   const partition = 'astra-captcha-' + rid();
   const ses = session.fromPartition(partition);
-  try { ses.setUserAgent(ua); } catch (e) { /* ignore */ }
-  applyLanguageToSession(ses);
+  // ONEMLI: session geneline BigpointClient/Unity UA'si YAZILMAZ. Aksi halde
+  // hCaptcha iframe/api istekleri de ayni UA ile cikar ve bazi bilgisayarlarda
+  // widget sonsuz yukleniyor (spinner) halinde kalir. Normal moddaki gibi ana
+  // sayfa UA'si loadURL({userAgent}) ile verilir; alt kaynaklar/iframe'ler
+  // app.userAgentFallback (Chrome/87) kullanir.
+  applyCaptchaRequestHeaders(ses);
   await applyLanguageCookie(ses);
 
   const proxyTypes = [];
@@ -1367,7 +1404,9 @@ async function runCaptchaMode(cfg) {
     }
   };
   await applyProxy();
-  installCaptchaFilters(ses, DIAG_DIR);
+  // Tracker engelleme yalnizca proxy varsa (proxy tunel limitini korumak icin)
+  // uygulanir; dogrudan baglantida normal tarayici gibi tum kaynaklar yuklenir.
+  installCaptchaFilters(ses, DIAG_DIR, !!(cfg.proxyHost && cfg.proxyPort));
 
   const resultFile = cfg.resultFile;
   const timeoutMs = Math.max(10000, cfg.timeout || 120000);
@@ -1376,6 +1415,7 @@ async function runCaptchaMode(cfg) {
   let poll = null;
   let countdownTimer = null;
   let noCaptchaTimer = null;
+  let autoClickTimer = null;
   let currentIp = '';
   const finish = (text, delayMs) => {
     if (done) return;
@@ -1384,6 +1424,7 @@ async function runCaptchaMode(cfg) {
     if (timer) clearTimeout(timer);
     if (countdownTimer) clearInterval(countdownTimer);
     if (noCaptchaTimer) clearTimeout(noCaptchaTimer);
+    if (autoClickTimer) clearInterval(autoClickTimer);
     // Token disindaki sonuclara Astra'nin cikis IP'sini ekle (bot loglar).
     let out = text;
     if (currentIp && !String(text).startsWith('[captchaResult]')) out = text + '|astraIp=' + currentIp;
@@ -1555,7 +1596,59 @@ async function runCaptchaMode(cfg) {
     if (env === '0' || env === 'false' || env === 'no' || env === 'off') return false;
     try { return readSettings().captchaAutoClick === true; } catch (e) { return false; }
   })();
-  let autoClickDone = false;
+  // captcha-auto-click-retry: hCaptcha widget gec yuklenirse (spinner) ilk tik
+  // bos gidebilir; token/challenge gelene kadar insan benzeri tiklamayi birkac
+  // kez tekrarla. Boylece yavas bilgisayar/agda 45 sn timeout'a dusmez.
+  let autoClickBusy = false;
+  let autoClickAttempts = 0;
+  let lastAutoClickAt = 0;
+  let autoClickMaxLogged = false;
+  const autoClickStartAt = Date.now();
+  const AUTO_CLICK_MAX_ATTEMPTS = 8;
+  const AUTO_CLICK_RETRY_MS = 7000;
+
+  // Captcha penceresinde normal moddaki preload yok; Quantcast vb. cerez izni
+  // katmanini kendimiz kabul ederiz (yoksa checkbox tiklamasi engellenebilir).
+  const dismissConsent = async () => {
+    if (done || win.isDestroyed()) return '';
+    let what = '';
+    try {
+      what = await win.webContents.executeJavaScript(`(function(){
+        function vis(el){try{var b=el.getBoundingClientRect();var s=getComputedStyle(el);return b.width>0&&b.height>0&&s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0';}catch(e){return false;}}
+        var q=document.querySelector('.qc-cmp2-summary-buttons button[mode="primary"]');
+        if(q&&vis(q)){q.click();return 'quantcast';}
+        var known=['#accept-btn','#truste-consent-button','.truste-consent-button','#onetrust-accept-btn-handler','#cmpbntyestxt','#didomi-notice-agree-button','.didomi-components-button--positive'];
+        for(var k=0;k<known.length;k++){var e=document.querySelector(known[k]);if(e&&vis(e)){e.click();return 'known:'+known[k];}}
+        var re=/(kabul|accept|agree|allow all|allow|onay|zustimm|akzeptier|aceptar|accepter|accetta|akceptuj|priimti|aceitar|acord)/i;
+        var els=document.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"],a');
+        var best=null,bestScore=-1,bestText='';
+        for(var i=0;i<els.length;i++){var el=els[i];if(!vis(el))continue;
+          var t=String(el.innerText||el.value||el.getAttribute('aria-label')||'').replace(/\\s+/g,' ').trim();
+          if(!t||t.length>50||!re.test(t))continue;
+          var sc=1;if(/accept|kabul|agree|allow|onay|zustimm|akzeptier|aceptar|accepter/i.test(t))sc+=2;
+          if(/all|tum|t\\u00fcm|alle|tout|todos|hepsi/i.test(t))sc+=1;
+          if(el.tagName==='BUTTON'||el.getAttribute('role')==='button')sc+=1;
+          if(sc>bestScore){bestScore=sc;best=el;bestText=t;}}
+        if(best){best.click();return 'text:'+bestText;}
+        return '';
+      })();`, true);
+      if (what) {
+        console.log('Captcha consent accepted: ' + what);
+        try {
+          await win.webContents.executeJavaScript(`(function(){try{var c=document.getElementById('qc-cmp2-container');if(c)c.style.display='none';var cl=document.querySelector('.qc-cmp-cleanslate');if(cl)cl.style.display='none';var c2=document.getElementById('cmp-container');if(c2)c2.style.display='none';if(document.documentElement)document.documentElement.style.overflow='auto';if(document.body)document.body.style.overflow='auto';}catch(e){}return true;})()`, true);
+        } catch (e) { /* ignore */ }
+      }
+    } catch (e) { /* ignore */ }
+    return what;
+  };
+
+  // Buyuk sabit/kaplama katmanlarini (CMP backdrop vb.) gizle; hCaptcha'ya dokunma.
+  const neutralizeOverlays = async () => {
+    if (done || win.isDestroyed()) return;
+    try {
+      await win.webContents.executeJavaScript(`(function(){try{var vw=window.innerWidth||1280,vh=window.innerHeight||800;var all=document.querySelectorAll('body *');for(var i=0;i<all.length;i++){var el=all[i];if(el.tagName==='SCRIPT'||el.tagName==='STYLE'||el.tagName==='HTML'||el.tagName==='BODY')continue;if(el.id==='astra-ip'||el.id==='astra-autoclick'||el.id==='astra-note')continue;try{if(el.querySelector&&el.querySelector('iframe[src*="hcaptcha"], .h-captcha, #checkbox'))continue;}catch(e){}var s;try{s=getComputedStyle(el);}catch(e){continue;}if(s.position!=='fixed'&&s.position!=='sticky'&&s.position!=='absolute')continue;var b=el.getBoundingClientRect();if(b.width<vw*0.5||b.height<vh*0.5)continue;var z=parseInt(s.zIndex||'0',10);if(isNaN(z))z=0;if(z<100)continue;el.style.setProperty('display','none','important');el.style.setProperty('pointer-events','none','important');}if(document.documentElement)document.documentElement.style.overflow='auto';if(document.body)document.body.style.overflow='auto';return true;}catch(e){return false;}})()`, true);
+    } catch (e) { /* ignore */ }
+  };
 
   const captchaState = `(function(){
     var tok = '';
@@ -1587,41 +1680,72 @@ async function runCaptchaMode(cfg) {
   })();`;
 
   const autoClickCaptcha = async () => {
-    if (!autoClickEnabled || autoClickDone || done || win.isDestroyed()) return;
+    if (!autoClickEnabled || autoClickBusy || done || win.isDestroyed()) return;
+    if (Date.now() - autoClickStartAt < 3000) return;
+    if (Date.now() - lastAutoClickAt < AUTO_CLICK_RETRY_MS) return;
     let st = null;
     try { st = await win.webContents.executeJavaScript(captchaState, true); } catch (e) { return; }
     if (!st || st.token || st.challengeOpen || !st.checkbox) return;
-    autoClickDone = true;
+    if (autoClickAttempts >= AUTO_CLICK_MAX_ATTEMPTS) {
+      if (!autoClickMaxLogged) {
+        autoClickMaxLogged = true;
+        console.log('Auto-click: max attempts reached');
+      }
+      return;
+    }
 
+    autoClickBusy = true;
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
     const rnd = (a, b) => a + Math.random() * (b - a);
-    const tx = st.checkbox.x;
-    const ty = st.checkbox.y;
-    // Insan benzeri kavisli fare akisi CDP Input.dispatchMouseEvent ile gonderilir
-    // (sendInputEvent OOPIF icindeki hCaptcha kutusuna ulasmadi; CDP koordinatlari
-    // viewport CSS px oldugu icin getBoundingClientRect ile birebir uyusuyor).
     const dbg = win.webContents.debugger;
     let attachedHere = false;
     try {
-      if (!dbg.isAttached()) { dbg.attach('1.3'); attachedHere = true; }
-    } catch (e) {
-      console.log('Auto-click: debugger attach failed: ' + e.message);
-      return;
-    }
-    const send = (type, x, y, buttons, clickCount) => dbg.sendCommand('Input.dispatchMouseEvent', {
-      type,
-      x: Math.round(x),
-      y: Math.round(y),
-      button: type === 'mouseMoved' ? 'none' : 'left',
-      buttons: buttons | 0,
-      clickCount: clickCount | 0
-    }).catch(() => {});
-    const move = (x, y) => send('mouseMoved', x, y, 0, 0);
+      // Tiklamadan once engelleyici katmanlari temizle ve kutuyu tekrar ortala.
+      await dismissConsent();
+      await neutralizeOverlays();
+      await scrollToCaptcha();
+      await wait(350);
+      try { st = await win.webContents.executeJavaScript(captchaState, true); } catch (e) { st = null; }
+      if (!st || st.token || st.challengeOpen || !st.checkbox) return;
 
-    try {
-      try { win.focus(); } catch (e) { /* ignore */ }
       let cw = 900, ch = 700;
       try { const b = win.getContentBounds(); cw = b.width; ch = b.height; } catch (e) { /* ignore */ }
+      const tx = st.checkbox.x;
+      const ty = st.checkbox.y;
+      if (!(tx > 2 && ty > 2 && tx < cw - 2 && ty < ch - 2)) {
+        lastAutoClickAt = Date.now();
+        console.log('Auto-click: checkbox outside viewport (' + Math.round(tx) + ',' + Math.round(ty) + ' in ' + cw + 'x' + ch + ')');
+        return;
+      }
+
+      autoClickAttempts++;
+      lastAutoClickAt = Date.now();
+
+      // Insan benzeri kavisli fare akisi CDP Input.dispatchMouseEvent ile gonderilir
+      // (sendInputEvent OOPIF icindeki hCaptcha kutusuna ulasmadi; CDP koordinatlari
+      // viewport CSS px oldugu icin getBoundingClientRect ile birebir uyusuyor).
+      try {
+        if (!dbg.isAttached()) { dbg.attach('1.3'); attachedHere = true; }
+      } catch (e) {
+        console.log('Auto-click: debugger attach failed: ' + e.message);
+        return;
+      }
+      const detachDebugger = () => {
+        if (!attachedHere) return;
+        try { dbg.detach(); } catch (e) { /* ignore */ }
+        attachedHere = false;
+      };
+      const send = (type, x, y, buttons, clickCount) => dbg.sendCommand('Input.dispatchMouseEvent', {
+        type,
+        x: Math.round(x),
+        y: Math.round(y),
+        button: type === 'mouseMoved' ? 'none' : 'left',
+        buttons: buttons | 0,
+        clickCount: clickCount | 0
+      }).catch(() => {});
+      const move = (x, y) => send('mouseMoved', x, y, 0, 0);
+
+      try { win.focus(); } catch (e) { /* ignore */ }
       // Baslangic: kutunun alt-sol/sag tarafinda rastgele bir nokta.
       const side = Math.random() < 0.5 ? -1 : 1;
       const sx = Math.min(Math.max(8, tx + side * rnd(90, 220)), Math.max(8, cw - 8));
@@ -1653,16 +1777,22 @@ async function runCaptchaMode(cfg) {
       await send('mousePressed', dx, dy, 1, 1);
       await wait(rnd(70, 140));
       await send('mouseReleased', dx, dy, 0, 1);
-      console.log('Auto-click: checkbox at ' + Math.round(tx) + ',' + Math.round(ty));
+      // hCaptcha'nin hsw/fingerprint adimi tiklamadan hemen sonra calisir;
+      // debugger'i mumkun oldugunca erken birak.
+      detachDebugger();
+      console.log('Auto-click: checkbox at ' + Math.round(tx) + ',' + Math.round(ty)
+        + ' (attempt ' + autoClickAttempts + ')');
 
       try {
         await win.webContents.executeJavaScript(`(function(){
-          if (document.getElementById('astra-autoclick')) return;
-          var d = document.createElement('div');
-          d.id = 'astra-autoclick';
-          d.style.cssText = 'position:fixed;left:8px;bottom:8px;background:rgba(0,0,0,.78);color:#ffd479;font:12px Segoe UI,Arial;padding:4px 8px;border-radius:4px;z-index:2147483647';
-          d.textContent = 'Auto-click sent. If a challenge appears, solve it manually.';
-          document.body.appendChild(d);
+          var d = document.getElementById('astra-autoclick');
+          if (!d) {
+            d = document.createElement('div');
+            d.id = 'astra-autoclick';
+            d.style.cssText = 'position:fixed;left:8px;bottom:8px;background:rgba(0,0,0,.78);color:#ffd479;font:12px Segoe UI,Arial;padding:4px 8px;border-radius:4px;z-index:2147483647';
+            document.body.appendChild(d);
+          }
+          d.textContent = 'Auto-click sent (attempt ${autoClickAttempts}). If a challenge appears, solve it manually.';
         })();`, true);
       } catch (e) { /* ignore */ }
       await wait(120);
@@ -1670,6 +1800,7 @@ async function runCaptchaMode(cfg) {
       console.log('Auto-click failed: ' + e.message);
     } finally {
       if (attachedHere) { try { dbg.detach(); } catch (e) { /* ignore */ } }
+      autoClickBusy = false;
     }
   };
 
@@ -1858,6 +1989,13 @@ async function runCaptchaMode(cfg) {
       }
     }).catch(() => {});
   }, 500);
+
+  // Periyodik denetim: cerez izni/kaplama temizligi + gerekirse otomatik tiklamayi
+  // tekrar dene (hCaptcha widget'i gec yuklenirse ilk tik bos gidebilir).
+  autoClickTimer = setInterval(() => {
+    if (done || win.isDestroyed() || !autoClickEnabled) return;
+    dismissConsent().then(() => autoClickCaptcha()).catch(() => {});
+  }, 1500);
 
   try { win.setAlwaysOnTop(true); } catch (e) { /* ignore */ }
   try { win.show(); win.focus(); } catch (e) { /* ignore */ }
