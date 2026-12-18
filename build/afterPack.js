@@ -16,7 +16,7 @@ module.exports = async function (context) {
 
     // ESKI HALI: dosya surumu sabit "1.0.0.0" yaziliyordu (package.json surumuyle
     // uyusmuyordu; exe ozelliklerinde hep 1.0.0.0 gorunuyordu).
-    // YENI: surum package.json'dan alinir (orn. 1.0.7 -> "1.0.7.0").
+    // YENI: surum package.json'dan alinir (orn. 1.0.8 -> "1.0.8.0").
     const v = String(context.packager.appInfo.version || '1.0.0').split('.');
     while (v.length < 4) v.push('0');
     const fileVersion = v.slice(0, 4).join('.');
