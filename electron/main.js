@@ -1332,6 +1332,15 @@ function registerIpc() {
   });
 }
 
+ipcMain.on('captcha-consent-clicked', (event, info) => {
+  try {
+    const text = info && info.text ? String(info.text).slice(0, 80) : '';
+    const sel = info && info.sel ? String(info.sel) : '';
+    const url = info && info.url ? String(info.url) : '';
+    console.log('Captcha consent clicked (' + url + '): ' + text + (sel ? ' [' + sel + ']' : ''));
+  } catch (e) { /* ignore */ }
+});
+
 async function runCaptchaMode(cfg) {
   const c = (cfg.client || '').toLowerCase();
   const ua = c.includes('unity') ? 'DarkOrbit Unity Client 1.1.115' : 'BigpointClient/1.6.9';
@@ -1409,7 +1418,9 @@ async function runCaptchaMode(cfg) {
   installCaptchaFilters(ses, DIAG_DIR, !!(cfg.proxyHost && cfg.proxyPort));
 
   const resultFile = cfg.resultFile;
-  const timeoutMs = Math.max(10000, cfg.timeout || 120000);
+  // Geri sayim / captcha penceresi suresi en az 2 dakika (bot 45 sn gonderirse
+  // bile pencere 120 sn acik kalir ve baslikta 2 dakikalik geri sayim gorunur).
+  const timeoutMs = Math.max(120000, cfg.timeout || 120000);
   let done = false;
   let timer = null;
   let poll = null;
@@ -1464,6 +1475,10 @@ async function runCaptchaMode(cfg) {
     webPreferences: {
       partition,
       plugins: true,
+      preload: path.join(__dirname, 'captcha-preload.js'),
+      // Preload'un iframe'lerde de calismasi icin (gec acilan/iframe icindeki
+      // cerez izni butonlari tiklanabilsin). Sayfaya Node acilmiyor.
+      nodeIntegrationInSubFrames: true,
       contextIsolation: true,
       nodeIntegration: false,
       backgroundThrottling: false
@@ -1621,38 +1636,47 @@ async function runCaptchaMode(cfg) {
   let lastAutoClickAt = 0;
   let autoClickMaxLogged = false;
   const autoClickStartAt = Date.now();
-  const AUTO_CLICK_MAX_ATTEMPTS = 8;
+  const AUTO_CLICK_MAX_ATTEMPTS = 16;
   const AUTO_CLICK_RETRY_MS = 7000;
 
   // Captcha penceresinde normal moddaki preload yok; Quantcast vb. cerez izni
   // katmanini kendimiz kabul ederiz (yoksa checkbox tiklamasi engellenebilir).
+  // Gec acilan, shadow DOM veya iframe icindeki CMP'ler icin captcha-preload.js
+  // de her karede calisir; buradaki kontrol tiklamadan hemen once son bir temizlik.
   const dismissConsent = async () => {
     if (done || win.isDestroyed()) return '';
     let what = '';
     try {
       what = await win.webContents.executeJavaScript(`(function(){
-        function vis(el){try{var b=el.getBoundingClientRect();var s=getComputedStyle(el);return b.width>0&&b.height>0&&s.display!=='none'&&s.visibility!=='hidden'&&s.opacity!=='0';}catch(e){return false;}}
-        var q=document.querySelector('.qc-cmp2-summary-buttons button[mode="primary"]');
-        if(q&&vis(q)){q.click();return 'quantcast';}
-        var known=['#accept-btn','#truste-consent-button','.truste-consent-button','#onetrust-accept-btn-handler','#cmpbntyestxt','#didomi-notice-agree-button','.didomi-components-button--positive'];
-        for(var k=0;k<known.length;k++){var e=document.querySelector(known[k]);if(e&&vis(e)){e.click();return 'known:'+known[k];}}
-        var re=/(kabul|accept|agree|allow all|allow|onay|zustimm|akzeptier|aceptar|accepter|accetta|akceptuj|priimti|aceitar|acord)/i;
-        var els=document.querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"],a');
+        function par(n){if(!n)return null;if(n.parentElement)return n.parentElement;try{var r=n.getRootNode&&n.getRootNode();if(r&&r.host)return r.host;}catch(e){}return null;}
+        function vis(el){try{var b=el.getBoundingClientRect();if(!(b.width>2&&b.height>2))return false;var s=getComputedStyle(el);if(s.display==='none'||s.visibility==='hidden'||s.opacity==='0')return false;for(var n=par(el),i=0;n&&n.nodeType===1&&i<30;n=par(n),i++){var cs=getComputedStyle(n);if(cs.display==='none'||cs.visibility==='hidden'||parseFloat(cs.opacity||'1')===0)return false;}return true;}catch(e){return false;}}
+        function ic(n){try{return String(n.id||'')+' '+(typeof n.className==='string'?n.className:'')}catch(e){return ''}}
+        function bad(el){for(var n=el,i=0;n&&n.nodeType===1&&i<15;n=par(n),i++){var s=ic(n).toLowerCase();if(s.indexOf('hcaptcha')>=0||s.indexOf('h-captcha')>=0||s.indexOf('bgcdw_captcha')>=0||s.indexOf('recaptcha')>=0)return true;}return false;}
+        var roots=[];(function walk(root,depth){if(!root||depth>8)return;roots.push(root);var all;try{all=root.querySelectorAll('*');}catch(e){return;}for(var i=0;i<all.length;i++){try{if(all[i].shadowRoot)walk(all[i].shadowRoot,depth+1);}catch(e){}}})
+        (document,0);
+        var known=['.qc-cmp2-summary-buttons button[mode="primary"]','button.qc-cmp2-button[mode="primary"]','#accept-btn','#truste-consent-button','.truste-consent-button','#onetrust-accept-btn-handler','.onetrust-accept-btn-handler','#accept-recommended-btn-handler','#cmpbntyestxt','#didomi-notice-agree-button','.didomi-components-button--positive','#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll','#CybotCookiebotDialogBodyButtonAccept','.cky-btn-accept','.cmplz-btn.cmplz-accept','.fc-button.fc-cta-consent','.fc-primary-button','[data-testid="uc-accept-all-button"]','button[title="Accept All"]','button[title="Accept all"]','button[aria-label="Accept All"]','.sp_choice_type_11'];
+        for(var r=0;r<roots.length;r++){var root=roots[r];for(var k=0;k<known.length;k++){var nodes;try{nodes=root.querySelectorAll(known[k]);}catch(e){continue;}for(var i=0;i<nodes.length;i++){var q=nodes[i];if(!bad(q)&&vis(q)){q.click();return 'known:'+known[k];}}}}
+        var re=/(accept|agree|allow|consent|kabul|onay|zustimm|akzeptier|einverstanden|erlaub|aceptar|acepto|accepter|accetta|accetto|akceptuj|zgadzam|priimti|sutinku|aceitar|concordo|acord|toestaan|akkoord|begrepen|acceptera|godkänn|tillåt|hyväksy|salli|принять|соглас|прийняти|погодж|允许|同意|接受|同意する|동의|허용|قبول|موافق)/i;
+        var neg=/(manage|settings|preferences|customi[sz]e|options|details|reject|decline|refuse|dismiss|learn more|more info|necessary only|essential only|only necessary|only essential|ayarlar|tercihler|reddet|sadece gerekli|ablehnen|nur notwendige|rechazar|solo necesarias|refuser|rifiuta|odrzuć|tylko niezbędne|apenas necessários)/i;
+        var allRe=/(all|tum|tüm|alle|tout|todos|tudo|wszystko|viss|全部|すべて|전체|hepsi)/i;
         var best=null,bestScore=-1,bestText='';
-        for(var i=0;i<els.length;i++){var el=els[i];if(!vis(el))continue;
-          var t=String(el.innerText||el.value||el.getAttribute('aria-label')||'').replace(/\\s+/g,' ').trim();
-          if(!t||t.length>50||!re.test(t))continue;
-          var sc=1;if(/accept|kabul|agree|allow|onay|zustimm|akzeptier|aceptar|accepter/i.test(t))sc+=2;
-          if(/all|tum|t\\u00fcm|alle|tout|todos|hepsi/i.test(t))sc+=1;
-          if(el.tagName==='BUTTON'||el.getAttribute('role')==='button')sc+=1;
-          if(sc>bestScore){bestScore=sc;best=el;bestText=t;}}
-        if(best){best.click();return 'text:'+bestText;}
+        for(var r2=0;r2<roots.length;r2++){var els;try{els=roots[r2].querySelectorAll('button,[role="button"],input[type="button"],input[type="submit"],a');}catch(e){continue;}
+          for(var j=0;j<els.length;j++){var el=els[j];if(bad(el)||!vis(el))continue;
+            var t=String(el.innerText||el.value||el.getAttribute('aria-label')||el.getAttribute('title')||'').replace(/\\s+/g,' ').trim();
+            if(!t||t.length>90||!re.test(t)||neg.test(t))continue;
+            var sc=1;if(/(accept|kabul|agree|allow|consent|zustimm|akzeptier|aceptar|accepter|accetta|akceptuj|aceitar|toestaan|akkoord)/i.test(t))sc+=2;
+            if(allRe.test(t))sc+=1;
+            if(el.tagName==='BUTTON'||el.getAttribute('role')==='button')sc+=1;
+            var ov=false;for(var n=el,i2=0;n&&n.nodeType===1&&i2<15;n=par(n),i2++){var s2=ic(n).toLowerCase();if(/cookie|consent|privacy|gdpr|cmp|çerez|cerez|gizlilik|datenschutz|quantcast|onetrust|didomi|usercentrics|sourcepoint|trustarc|truste/.test(s2)){ov=true;break;}try{var st=getComputedStyle(n);if((st.position==='fixed'||st.position==='sticky')&&(parseInt(st.zIndex||'0',10)||0)>=10){ov=true;break;}}catch(e){}}
+            if(ov)sc+=2;
+            if(sc>bestScore){bestScore=sc;best=el;bestText=t;}}}
+        if(best&&bestScore>=3){best.click();return 'text:'+bestText;}
         return '';
       })();`, true);
       if (what) {
         console.log('Captcha consent accepted: ' + what);
         try {
-          await win.webContents.executeJavaScript(`(function(){try{var c=document.getElementById('qc-cmp2-container');if(c)c.style.display='none';var cl=document.querySelector('.qc-cmp-cleanslate');if(cl)cl.style.display='none';var c2=document.getElementById('cmp-container');if(c2)c2.style.display='none';if(document.documentElement)document.documentElement.style.overflow='auto';if(document.body)document.body.style.overflow='auto';}catch(e){}return true;})()`, true);
+          await win.webContents.executeJavaScript(`(function(){try{var ids=['qc-cmp2-container','cmp-container','onetrust-consent-sdk','didomi-host','usercentrics-root','CybotCookiebotDialog'];for(var i=0;i<ids.length;i++){var c=document.getElementById(ids[i]);if(c)c.style.display='none';}var cls=['qc-cmp-cleanslate','qc-cmp2-container','ot-sdk-container','didomi-popup-container'];for(var j=0;j<cls.length;j++){var es=document.querySelectorAll('.'+cls[j]);for(var k=0;k<es.length;k++)es[k].style.display='none';}if(document.documentElement)document.documentElement.style.overflow='auto';if(document.body)document.body.style.overflow='auto';}catch(e){}return true;})()`, true);
         } catch (e) { /* ignore */ }
       }
     } catch (e) { /* ignore */ }
@@ -1663,7 +1687,7 @@ async function runCaptchaMode(cfg) {
   const neutralizeOverlays = async () => {
     if (done || win.isDestroyed()) return;
     try {
-      await win.webContents.executeJavaScript(`(function(){try{var vw=window.innerWidth||1280,vh=window.innerHeight||800;var all=document.querySelectorAll('body *');for(var i=0;i<all.length;i++){var el=all[i];if(el.tagName==='SCRIPT'||el.tagName==='STYLE'||el.tagName==='HTML'||el.tagName==='BODY')continue;if(el.id==='astra-ip'||el.id==='astra-autoclick'||el.id==='astra-note')continue;try{if(el.querySelector&&el.querySelector('iframe[src*="hcaptcha"], .h-captcha, #checkbox'))continue;}catch(e){}var s;try{s=getComputedStyle(el);}catch(e){continue;}if(s.position!=='fixed'&&s.position!=='sticky'&&s.position!=='absolute')continue;var b=el.getBoundingClientRect();if(b.width<vw*0.5||b.height<vh*0.5)continue;var z=parseInt(s.zIndex||'0',10);if(isNaN(z))z=0;if(z<100)continue;el.style.setProperty('display','none','important');el.style.setProperty('pointer-events','none','important');}if(document.documentElement)document.documentElement.style.overflow='auto';if(document.body)document.body.style.overflow='auto';return true;}catch(e){return false;}})()`, true);
+      await win.webContents.executeJavaScript(`(function(){try{var vw=window.innerWidth||1280,vh=window.innerHeight||800;var all=document.querySelectorAll('body *');for(var i=0;i<all.length;i++){var el=all[i];if(el.tagName==='SCRIPT'||el.tagName==='STYLE'||el.tagName==='HTML'||el.tagName==='BODY')continue;if(el.id==='astra-ip'||el.id==='astra-autoclick'||el.id==='astra-note')continue;try{if(el.querySelector&&el.querySelector('iframe[src*="hcaptcha"], .h-captcha, #checkbox'))continue;}catch(e){}var ic=String(el.id||'')+' '+(typeof el.className==='string'?el.className:'');if(/qc-cmp|cmp-|onetrust|didomi|usercentrics|CybotCookiebot|truste|sp_message|privacy-mgmt/i.test(ic)){el.style.setProperty('display','none','important');el.style.setProperty('pointer-events','none','important');continue;}var s;try{s=getComputedStyle(el);}catch(e){continue;}if(s.position!=='fixed'&&s.position!=='sticky'&&s.position!=='absolute')continue;var b=el.getBoundingClientRect();if(b.width<vw*0.5||b.height<vh*0.5)continue;var z=parseInt(s.zIndex||'0',10);if(isNaN(z))z=0;if(z<100)continue;el.style.setProperty('display','none','important');el.style.setProperty('pointer-events','none','important');}if(document.documentElement)document.documentElement.style.overflow='auto';if(document.body)document.body.style.overflow='auto';return true;}catch(e){return false;}})()`, true);
     } catch (e) { /* ignore */ }
   };
 
@@ -2009,8 +2033,9 @@ async function runCaptchaMode(cfg) {
 
   // Periyodik denetim: cerez izni/kaplama temizligi + gerekirse otomatik tiklamayi
   // tekrar dene (hCaptcha widget'i gec yuklenirse ilk tik bos gidebilir).
+  // Cerez izni auto-click kapaliyken de kapatilir (gec acilan CMP'ler dahil).
   autoClickTimer = setInterval(() => {
-    if (done || win.isDestroyed() || !autoClickEnabled) return;
+    if (done || win.isDestroyed()) return;
     dismissConsent().then(() => autoClickCaptcha()).catch(() => {});
   }, 1500);
 
