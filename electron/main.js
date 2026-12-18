@@ -637,10 +637,8 @@ function prepareLanguageSession(ses) {
 // Captcha modu istek basliklari:
 //  - Dil seciliyse Accept-Language normal moddaki gibi uygulanir.
 //  - hCaptcha alan adlarina giden TUM istekler (api.js, iframe HTML, checksiteconfig,
-//    hsw.js, getcaptcha...) gercek tarayici UA'si (app.userAgentFallback = Chrome/87)
-//    ile cikar. Aksi halde api.js/iframe istekleri BigpointClient/Unity gibi bot
-//    UA'lariyla gidiyor, iframe ici istekler ise Chrome/87 kullaniyordu; bu tutarsizlik
-//    bazi makinelerde hCaptcha'nin hsw adiminda sonsuz spinner'da kalmasina yol aciyor.
+//    hsw.js, getcaptcha...) dahil her istek normal moddaki gibi BigpointClient/1.6.9
+//    UA'si ile cikar. Boylece main frame / iframe / API istekleri arasinda UA farki olmaz.
 function applyCaptchaRequestHeaders(ses) {
   try {
     ses.webRequest.onBeforeSendHeaders((details, callback) => {
@@ -658,7 +656,7 @@ function applyCaptchaRequestHeaders(ses) {
           for (const key of Object.keys(headers)) {
             if (key.toLowerCase() === 'user-agent') delete headers[key];
           }
-          headers['User-Agent'] = app.userAgentFallback;
+          headers['User-Agent'] = 'BigpointClient/1.6.9';
         }
       } catch (e) { /* ignore */ }
       callback({ requestHeaders: headers });
@@ -1342,15 +1340,12 @@ ipcMain.on('captcha-consent-clicked', (event, info) => {
 });
 
 async function runCaptchaMode(cfg) {
-  const c = (cfg.client || '').toLowerCase();
-  const ua = c.includes('unity') ? 'DarkOrbit Unity Client 1.1.115' : 'BigpointClient/1.6.9';
+  // Captcha sayfasi normal moddaki gibi her zaman BigpointClient/1.6.9 UA'si ile acilir.
+  const ua = 'BigpointClient/1.6.9';
   const partition = 'astra-captcha-' + rid();
   const ses = session.fromPartition(partition);
-  // ONEMLI: session geneline BigpointClient/Unity UA'si YAZILMAZ. Aksi halde
-  // hCaptcha iframe/api istekleri de ayni UA ile cikar ve bazi bilgisayarlarda
-  // widget sonsuz yukleniyor (spinner) halinde kalir. Normal moddaki gibi ana
-  // sayfa UA'si loadURL({userAgent}) ile verilir; alt kaynaklar/iframe'ler
-  // app.userAgentFallback (Chrome/87) kullanir.
+  // Session geneline de BigpointClient/1.6.9 yazilir; hCaptcha dahil tum istekler ayni UA ile cikar.
+  try { ses.setUserAgent(ua); } catch (e) { /* ignore */ }
   applyCaptchaRequestHeaders(ses);
   await applyLanguageCookie(ses);
 
@@ -1594,8 +1589,11 @@ async function runCaptchaMode(cfg) {
       document.body.appendChild(d);
     })();`, true).catch(() => {});
   };
-  await refreshIp();
-
+  // ONEMLI: refreshIp/egressIP sayfa yuklenmeden ONCE cagrilmaz. Ayni session
+  // uzerinde net.request ile api.ipify.org'a gitmek bazi bilgisayarlarda hCaptcha
+  // hsw.js'nin sonsuz spinner'da kalmasina yol aciyor. IP bilgisi sayfa
+  // yuklendikten sonra did-finish-load icindeki refreshIp() ile alinir.
+  // marker: captcha-no-egressip-before-load
   timer = setTimeout(() => finish('[captchaFailed]timeout'), timeoutMs);
   const titleDeadline = Date.now() + timeoutMs;
   countdownTimer = setInterval(() => {
@@ -1975,7 +1973,6 @@ async function runCaptchaMode(cfg) {
       proxyIdx++;
       console.log('Load failed (' + errorCode + '), proxy tipi tekrar deneniyor: ' + proxyTypes[proxyIdx]);
       await applyProxy();
-      await refreshIp();
       try { await win.loadURL(localizeUrl(cfg.url || 'https://www.darkorbit.com/'), { userAgent: ua }); } catch (e) { /* asagida ele alinir */ }
       return;
     }
