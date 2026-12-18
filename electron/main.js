@@ -15,7 +15,7 @@
 //    "Astra Browser.exe" --selftest
 // ============================================================
 
-const { app, BrowserWindow, session, Menu, MenuItem, clipboard, ipcMain, net, shell } = require('electron');
+const { app, BrowserWindow, session, Menu, MenuItem, clipboard, ipcMain, net, shell, screen } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
@@ -1435,21 +1435,38 @@ async function runCaptchaMode(cfg) {
     setTimeout(() => { try { app.quit(); } catch (e) { /* ignore */ } }, delayMs === undefined ? 200 : delayMs);
   };
 
+  // Ayni bilgisayarda ayni anda birden fazla captcha cozulebilir: pencereleri
+  // pid'e gore hafif kaydirarak tam ust uste binmelerini engelle; arka planda
+  // kalinca zamanlayici/hCaptcha yavaslamasin diye backgroundThrottling kapali.
+  let capW = cfg.width || 480, capH = cfg.height || 560;
+  let capX, capY;
+  try {
+    const wa = screen.getPrimaryDisplay().workArea;
+    const slot = process.pid % 6;
+    const col = slot % 3;
+    const row = Math.floor(slot / 3);
+    const baseX = Math.round(wa.x + (wa.width - capW) / 2);
+    const baseY = Math.round(wa.y + (wa.height - capH) / 2);
+    capX = Math.min(Math.max(wa.x, baseX + (col - 1) * 90), wa.x + Math.max(0, wa.width - capW));
+    capY = Math.min(Math.max(wa.y, baseY + (row === 0 ? -60 : 60)), wa.y + Math.max(0, wa.height - capH));
+  } catch (e) { capX = undefined; capY = undefined; }
+
   const win = new BrowserWindow({
-    width: cfg.width || 480,
-    height: cfg.height || 560,
+    width: capW,
+    height: capH,
+    ...(capX !== undefined ? { x: capX, y: capY } : { center: true }),
     title: 'DarkOrbit Captcha',
     icon: ICON_PATH,
     backgroundColor: '#000000',
     autoHideMenuBar: true,
     resizable: true,
-    center: true,
     alwaysOnTop: true,
     webPreferences: {
       partition,
       plugins: true,
       contextIsolation: true,
-      nodeIntegration: false
+      nodeIntegration: false,
+      backgroundThrottling: false
     }
   });
   win.setMenuBarVisibility(false);
